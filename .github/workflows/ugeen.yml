@@ -1,0 +1,46 @@
+name: ugeen
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '0 */6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  login:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        account: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 20 }
+
+      - name: Install
+        run: |
+          sudo apt-get update && sudo apt-get install -y xvfb
+          npm i puppeteer-core
+          npx puppeteer browsers install firefox@stable
+          echo "FIREFOX_PATH=$(find ~/.cache/puppeteer -type f -name firefox -perm -u+x | head -1)" >> $GITHUB_ENV
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/.ugeen-profile-${{ matrix.account }}
+          key: ff-${{ matrix.account }}
+
+      - name: Login
+        env:
+          ACCOUNT: ${{ matrix.account }}
+          NOPECHA_KEY: ${{ secrets.NOPECHA_KEY }}
+          UGEEN_PASSWORD: ${{ secrets.UGEEN_PASSWORD }}
+          DIR: ${{ github.workspace }}/data
+        run: |
+          mkdir -p "$DIR"
+          printf '%s\n' "${{ secrets.ACCOUNTS }}" > "$DIR/accounts.txt"
+          rm -f ~/.ugeen-profile-${{ matrix.account }}/lock
+          xvfb-run -a node login_x11.mjs
