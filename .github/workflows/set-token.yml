@@ -1,1 +1,65 @@
 
+name: set-token
+
+on:
+  workflow_dispatch:
+    inputs:
+      account:
+        description: "Account number (1-10)"
+        required: true
+        type: string
+      token:
+        description: "JWT Token (eyJ...)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  save:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-node@v4
+        with: { node-version: "20" }
+
+      - name: Upload token to bot
+        env:
+          TOKENS_URL: ${{ secrets.TOKENS_URL }}
+          ACC: ${{ inputs.account }}
+          TOK: ${{ inputs.token }}
+        run: |
+          node - << 'EOF'
+          const url = (process.env.TOKENS_URL || '').trim();
+          const acc = (process.env.ACC || '').trim();
+          const tok = (process.env.TOK || '').trim();
+
+          if (!url) {
+            console.error('ERROR: TOKENS_URL secret is missing');
+            process.exit(1);
+          }
+          if (!/^\d+$/.test(acc) || Number(acc) < 1) {
+            console.error('ERROR: account must be a positive number');
+            process.exit(1);
+          }
+          if (!tok || tok.split('.').length !== 3) {
+            console.error('ERROR: invalid JWT token format');
+            process.exit(1);
+          }
+
+          const res = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ [acc]: tok }),
+            redirect: 'follow',
+          });
+          const text = await res.text();
+          let data = null;
+          try { data = JSON.parse(text); } catch {}
+          if (data?.ok) {
+            console.log(`SUCCESS: Account ${acc} token updated!`);
+          } else {
+            console.error('UPLOAD FAILED:', text.slice(0, 200));
+            process.exit(1);
+          }
+          EOF
