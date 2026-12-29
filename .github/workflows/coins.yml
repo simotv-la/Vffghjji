@@ -22,8 +22,10 @@ jobs:
         include:
           - name: "الحساب 1"
             cookie_secret: ALIEXPRESS_COOKIES
+            chat_id_secret: TELEGRAM_CHAT_ID
           - name: "الحساب 2"
             cookie_secret: ALIEXPRESS_COOKIES_2
+            chat_id_secret: TELEGRAM_CHAT_ID_2
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -61,5 +63,5 @@ jobs:
           ACCOUNT_NAME: ${{ matrix.name }}
           ALIEXPRESS_COOKIES: ${{ secrets[matrix.cookie_secret] }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_CHAT_ID: ${{ secrets[matrix.chat_id_secret] }}
         run: python coin.py
