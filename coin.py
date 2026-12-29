@@ -426,18 +426,24 @@ def read_balance_card(page):
           const els = [...document.querySelectorAll('div,span,a,p')];
           const hit = els.find(e => {
             const t = (e.innerText || '').trim();
-            return t === 'My coins' || t === 'Coins' || t === '\u0643\u0648\u064a\u0646\u0632';
+            return t === 'My coins' || t === 'Coins' || t === '\u0643\u0648\u064a\u0646\u0632'
+              || t.startsWith('My coins') || t.startsWith('Coins');
           });
-          if (!hit) return null;
-          let card = hit.parentElement;
-          for (let i = 0; i < 5 && card; i++) {
-            const t = card.innerText || '';
-            if (/\d{2,6}/.test(t)) break;
-            card = card.parentElement;
+          if (hit) {
+            let card = hit.parentElement;
+            for (let i = 0; i < 5 && card; i++) {
+              const t = card.innerText || '';
+              if (/\d{1,6}/.test(t)) break;
+              card = card.parentElement;
+            }
+            if (card) {
+              const m = (card.innerText || '').match(/(?:^|\n)\s*(\d{1,6})\s*(?:\n|$)/);
+              if (m) return parseInt(m[1], 10);
+            }
           }
-          if (!card) return null;
-          const m = (card.innerText || '').match(/(?:^|\n)\s*(\d{1,6})\s*(?:\n|$)/);
-          return m ? parseInt(m[1], 10) : null;
+          const body = document.body ? (document.body.innerText || '') : '';
+          const bm = body.match(/My coins[\s\S]{0,120}?(\d{1,6})/);
+          return bm ? parseInt(bm[1], 10) : null;
         })()""")
     except Exception:  # noqa: BLE001
         return None
@@ -461,7 +467,7 @@ def read_balance(page):
                 found = ""
                 if box:
                     for d in col.locator('[class*="aecoin-digitItem"]').all():
-                        b = d.bounding_box()
+                        b = d.bounding_box(timeout=2000)
                         if not b:
                             continue
                         cy = b["y"] + b["height"] / 2
@@ -474,17 +480,22 @@ def read_balance(page):
     except Exception as exc:  # noqa: BLE001
         log(f"  phone balance read failed: {exc}")
     try:
-        view = page.locator(".number-scroll-view").first.bounding_box()
+        view_loc = page.locator(".number-scroll-view")
+        if not view_loc.count():
+            return None
         cols = page.locator(".number-scroll-column")
         n = cols.count()
-        if not view or not n:
+        if not n:
+            return None
+        view = view_loc.first.bounding_box(timeout=3000)
+        if not view:
             return None
         digits = []
         for i in range(n):
             col = cols.nth(i)
             found = ""
             for d in col.locator(".number-scroll-digit").all():
-                b = d.bounding_box()
+                b = d.bounding_box(timeout=2000)
                 if not b:
                     continue
                 cy = b["y"] + b["height"] / 2
