@@ -1,4 +1,4 @@
-name: coins
+name: aliexpress-coins
 
 on:
   workflow_dispatch:
@@ -12,7 +12,6 @@ on:
           - all
           - "1"
           - "2"
-          - "3"
   schedule:
     - cron: "0 9 * * *"
 
@@ -40,10 +39,6 @@ jobs:
             name: "الحساب 2"
             cookie_secret: ALIEXPRESS_COOKIES_2
             chat_id_secret: TELEGRAM_CHAT_ID_2
-          - key: "3"
-            name: "الحساب 3"
-            cookie_secret: ALIEXPRESS_COOKIES_3
-            chat_id_secret: TELEGRAM_CHAT_ID_3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
