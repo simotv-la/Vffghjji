@@ -4,6 +4,9 @@
 Two stages, because each storefront has its own check-in:
   1. Korea on a desktop browser  -> collect, screenshot the Korean page.
   2. France on a phone browser   -> collect, screenshot the French page.
+Each stage also has its own coin page: the desktop host serves
+/p/coin-pc-index/index.html, the phone host m.aliexpress.com serves
+/p/coin-index/index.html (coin-pc-index is a 404 there).
 Then the account is put back to Morocco / English / MAD and both screenshots
 are sent to Telegram with what each stage added and the balance.
 
@@ -22,21 +25,40 @@ be opened or re-read never stops the rest.
 Collecting is the hard part: the check-in button is not always a real <button>,
 its label differs per language, and on the phone layout the card can sit inside
 an iframe or a shadow root. So collect_stage() tries four strategies in order,
-never stops on a failed click, verifies every attempt against the balance, and
-reloads the coins page once before giving up.
+never stops on a failed click, and clicks the way a person does (pointer travel,
+hover, press, release) because the card has been seen to credit a human click
+and ignore a scripted one. Every attempt is verified by polling the balance for
+up to 20s, and if the card is still there with the balance unmoved the page is
+reloaded once with a fresh mtop token before trying again.
 """
 import json
 import os
 import re
 import sys
+import time
 import unicodedata
 import urllib.parse
 import urllib.request
 
 from playwright.sync_api import sync_playwright
 
-COIN_PATH = "/p/coin-pc-index/index.html"
 BASE = "https://www.aliexpress.com"
+COIN_PATH = "/p/coin-pc-index/index.html"
+
+# The phone host has its own coin page: the desktop path is a 404 there, while
+# /p/coin-index/index.html renders the mobile check-in card. _immersiveMode is
+# what the site appends itself when it sends a phone to this page, and from=pc302
+# keeps the attribution the mobile build expects.
+MOBILE_BASE = "https://m.aliexpress.com"
+MOBILE_COIN_PATH = "/p/coin-index/index.html"
+MOBILE_COIN_QUERY = "?_immersiveMode=true&from=pc302"
+
+# How long a click gets to show up in the balance before the next strategy runs.
+BALANCE_POLL_S = 20.0
+BALANCE_POLL_EVERY_S = 2.0
+
+# The mtop H5 token pair the check-in API signs its calls with.
+MTOP_TOKEN_COOKIES = ("_m_h5_tk", "_m_h5_tk_enc")
 
 DESKTOP_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -361,8 +383,20 @@ def rewrite_region_cookie(ctx, region, currency, locale, site):
     )
 
 
-def open_coins(page, suffix="", wait_ms=8000):
-    url = f"{BASE}{COIN_PATH}{suffix}"
+def coins_url(suffix="", mobile=False):
+    """The coin page for the layout in use. The desktop URL is unchanged; the
+    phone host gets its own path and its own query, and a suffix (region
+    parameters) is appended to the query that is already there."""
+    if not mobile:
+        return f"{BASE}{COIN_PATH}{suffix}"
+    url = f"{MOBILE_BASE}{MOBILE_COIN_PATH}{MOBILE_COIN_QUERY}"
+    if suffix:
+        url += "&" + suffix.lstrip("?&")
+    return url
+
+
+def open_coins(page, suffix="", wait_ms=8000, mobile=False):
+    url = coins_url(suffix, mobile)
     log(f"GET {url}")
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=90000)
@@ -384,10 +418,39 @@ def money_text(page):
     return ""
 
 
+def read_balance_card(page):
+    """Read the number in the 'My coins' card. Language-proof fallback to the
+    odometer: the card is plain text, so it never miscounts the digits."""
+    try:
+        return page.evaluate("""(() => {
+          const els = [...document.querySelectorAll('div,span,a,p')];
+          const hit = els.find(e => {
+            const t = (e.innerText || '').trim();
+            return t === 'My coins' || t === 'Coins' || t === '\u0643\u0648\u064a\u0646\u0632';
+          });
+          if (!hit) return null;
+          let card = hit.parentElement;
+          for (let i = 0; i < 5 && card; i++) {
+            const t = card.innerText || '';
+            if (/\d{2,6}/.test(t)) break;
+            card = card.parentElement;
+          }
+          if (!card) return null;
+          const m = (card.innerText || '').match(/(?:^|\n)\s*(\d{1,6})\s*(?:\n|$)/);
+          return m ? parseInt(m[1], 10) : null;
+        })()""")
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def read_balance(page):
     """Desktop layout: .number-scroll-column, least significant digit first.
     Phone layout (m. site): [class*=aecoin-digitRollContainer], most significant
     first. Both are odometers, so read the digit that is actually in view."""
+    card = read_balance_card(page)
+    if isinstance(card, int) and card > 0:
+        log(f"  balance from the My coins card: {card}")
+        return card
     try:
         cols = page.locator('[class*="aecoin-digitRollContainer"]')
         if cols.count():
@@ -435,6 +498,35 @@ def read_balance(page):
     except Exception as exc:  # noqa: BLE001
         log(f"  balance read failed: {exc}")
     return None
+
+
+def poll_balance(page, before, timeout_s=None, interval_s=BALANCE_POLL_EVERY_S):
+    """Wait for the click to land instead of guessing one fixed delay.
+
+    A credited check-in shows up in the page's own state: the odometer rolls and
+    the card swaps to its collected form. Polling the balance catches that
+    whenever it happens, so a slow round trip no longer reads as a refusal and
+    a refusal no longer gets the benefit of the doubt. With no readable starting
+    balance there is nothing to compare, so the wait is short and the caller
+    falls back to the button-gone check."""
+    if timeout_s is None:
+        timeout_s = BALANCE_POLL_S if before is not None else 6.0
+    deadline = time.monotonic() + timeout_s
+    last = before
+    reads = 0
+    while True:
+        page.wait_for_timeout(int(interval_s * 1000))
+        reads += 1
+        now = read_balance(page)
+        if now is not None:
+            last = now
+            if before is not None and now > before:
+                log(f"    balance moved after {reads} poll(s): {before} -> {now}")
+                return now
+        if time.monotonic() >= deadline:
+            log(f"    balance poll: no change in {reads} poll(s) over {timeout_s:.0f}s "
+                f"(last={last})")
+            return last
 
 
 def streak_of(page):
@@ -562,6 +654,56 @@ def page_alive(page):
         return False
 
 
+def human_click(page, locator, label=""):
+    """Click the way a hand does: bring the element into view, travel to it in a
+    few steps, hover, press, hold for a moment, release.
+
+    A plain locator.click() lands on the element in one jump with no pointer
+    path and no press duration. On the coin check-in card that difference has
+    been visible: a person's click credits the coins, a scripted one on the same
+    card does not. This is still a real pointer through the browser, just with
+    the approach and the timing a person produces.
+
+    Returns False when the element cannot be aimed at (no box, or outside the
+    viewport after scrolling), so the caller can fall back to locator.click()."""
+    try:
+        locator.scroll_into_view_if_needed(timeout=5000)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        box = locator.bounding_box()
+    except Exception as exc:  # noqa: BLE001
+        log(f"    human click: no box ({exc})")
+        return False
+    if not box or box["width"] < 2 or box["height"] < 2:
+        log("    human click: the element has no usable box")
+        return False
+    vp = page.viewport_size or {"width": 1280, "height": 800}
+    cx = box["x"] + box["width"] / 2
+    cy = box["y"] + box["height"] / 2
+    if not (1 <= cx <= vp["width"] - 1 and 1 <= cy <= vp["height"] - 1):
+        log(f"    human click: target ({cx:.0f}, {cy:.0f}) is outside the viewport")
+        return False
+    # Approach from below-left, like a hand coming up to the button.
+    ax = min(max(cx - 90, 2), vp["width"] - 2)
+    ay = min(max(cy + 70, 2), vp["height"] - 2)
+    try:
+        page.mouse.move(ax, ay)
+        page.wait_for_timeout(150)
+        page.mouse.move((ax + cx) / 2, (ay + cy) / 2, steps=10)
+        page.wait_for_timeout(120)
+        page.mouse.move(cx, cy, steps=8)
+        page.wait_for_timeout(220)  # hover: the card reacts before the press
+        page.mouse.down()
+        page.wait_for_timeout(110)  # a hand holds the button down for a moment
+        page.mouse.up()
+    except Exception as exc:  # noqa: BLE001
+        log(f"    human click failed: {exc}")
+        return False
+    log(f"    human click at ({cx:.0f}, {cy:.0f}){label}")
+    return True
+
+
 def click_marked(frame, marker="data-coinbot-target"):
     loc = frame.locator(f'[{marker}="1"]')
     try:
@@ -571,12 +713,11 @@ def click_marked(frame, marker="data-coinbot-target"):
         return False
     if not n:
         return False
+    first = loc.first
+    if human_click(frame.page, first):
+        return True
     try:
-        loc.first.scroll_into_view_if_needed(timeout=5000)
-    except Exception:  # noqa: BLE001
-        pass
-    try:
-        loc.first.click(timeout=8000)
+        first.click(timeout=8000)
         return True
     except Exception as exc:  # noqa: BLE001
         log(f"    pointer click failed: {exc}")
@@ -609,6 +750,8 @@ def strat_role(page):
         return None
     log(f"    role=button exact name: {n} match(es)")
     for i in range(min(n, 3)):
+        if human_click(page, loc.nth(i), f" (role-button #{i})"):
+            return f"role-button #{i}"
         try:
             loc.nth(i).click(timeout=8000)
             return f"role-button #{i}"
@@ -628,6 +771,8 @@ def strat_exact_text(page):
         if not n:
             continue
         log(f"    {sel!r}: {n} match(es)")
+        if human_click(page, loc.first, f" ({sel!r})"):
+            return sel
         try:
             loc.first.click(timeout=8000)
             return sel
@@ -650,12 +795,52 @@ def strat_dom(page, plus=False):
     return None
 
 
-def collect_stage(page, shot_path, label):
+def refresh_mtop_token(ctx):
+    """Expire the mtop H5 token cookies so the page asks for a new one.
+
+    The check-in API signs every call with the _m_h5_tk token, and a stale token
+    makes the API answer FAIL_SYS_TOKEN_EXOIRED while the page itself still looks
+    healthy: the click goes through, nothing credits, nothing says why. Clearing
+    the pair and reloading makes the page fetch a fresh token on its next call.
+
+    Only the two token cookies are touched (empty value, expired in 1970), so the
+    session, the region cookie and everything else stay exactly as they were."""
+    try:
+        cookies = ctx.cookies()
+    except Exception as exc:  # noqa: BLE001
+        log(f"  could not read cookies for the mtop token refresh: {exc}")
+        return 0
+    stale = [c for c in cookies if c.get("name") in MTOP_TOKEN_COOKIES]
+    if not stale:
+        log("  no mtop token cookies to expire")
+        return 0
+    expired = []
+    for c in stale:
+        dead = {
+            "name": c["name"],
+            "value": "",
+            "domain": c.get("domain") or ".aliexpress.com",
+            "path": c.get("path") or "/",
+            "expires": 1,
+        }
+        try:
+            ctx.add_cookies([dead])
+            expired.append(f"{c['name']}@{dead['domain']}")
+        except Exception as exc:  # noqa: BLE001
+            log(f"  could not expire {c['name']} on {dead['domain']}: {exc}")
+    if expired:
+        log(f"  expired mtop token cookies: {', '.join(sorted(set(expired)))}")
+    return len(expired)
+
+
+def collect_stage(page, shot_path, label, mobile=False):
     """Read the balance, collect the check-in, screenshot, read again.
 
     Every strategy is tried in order, a failed click no longer ends the search,
-    and each attempt is checked against the balance. The coins page is reloaded
-    once before giving up.
+    and each attempt is checked against the balance by polling it for up to 20s,
+    so a click the page answers slowly is not mistaken for a refused one. When
+    the card is still there and the balance has not moved, the coins page is
+    reloaded once with a fresh mtop token and the strategies run a second time.
     """
     before = read_balance(page)
     money_before = money_text(page)
@@ -688,9 +873,8 @@ def collect_stage(page, shot_path, label):
                 continue
             clicked = True
             attempts.append(f"r{round_no}:{name}")
-            log(f"[{label}] clicked via {desc}")
-            page.wait_for_timeout(6000)
-            after = read_balance(page)
+            log(f"[{label}] clicked via {desc}; watching the balance")
+            after = poll_balance(page, before)
             if before is not None and after is not None:
                 if after > before:
                     collected = True
@@ -709,8 +893,15 @@ def collect_stage(page, shot_path, label):
         if collected:
             break
         if round_no == 1:
-            log(f"[{label}] nothing collected yet, reloading the coins page once")
-            open_coins(page)
+            alive = page_alive(page)
+            card = find_collect(page, mark=False)[1] is not None
+            if not card and alive:
+                log(f"[{label}] the check-in card is gone, nothing left to click")
+                break
+            log(f"[{label}] nothing collected yet (card={card}, alive={alive}); "
+                "reloading the coins page with a fresh mtop token")
+            refresh_mtop_token(page.context)
+            open_coins(page, mobile=mobile)
             page.wait_for_timeout(2000)
             if before is None:
                 before = read_balance(page)
@@ -1291,7 +1482,7 @@ def pick_row(rows, name):
     return None
 
 
-def work_task(page, ctx, row):
+def work_task(page, ctx, row, mobile=False):
     """Open one task, do what it asks, then come back to the sheet and re-read
     the row. Returns what really happened to it."""
     name = row["name"]
@@ -1329,7 +1520,7 @@ def work_task(page, ctx, row):
             # a claim is only counted when the row really turns done
             again = pick_row(read_tasks(page)[1], name)
             if again is None or not again.get("done"):
-                open_coins(page, wait_ms=4000)
+                open_coins(page, wait_ms=4000, mobile=mobile)
                 page.wait_for_timeout(1500)
                 if open_earn_sheet(page):
                     again = pick_row(read_tasks(page)[1], name)
@@ -1358,7 +1549,7 @@ def work_task(page, ctx, row):
 
         if navigated and task_page is not page:
             close_tab(ctx, task_page, page)
-        open_coins(page, wait_ms=4000)
+        open_coins(page, wait_ms=4000, mobile=mobile)
         page.wait_for_timeout(1500)
 
     if not res["completed"]:
@@ -1368,7 +1559,7 @@ def work_task(page, ctx, row):
     return res
 
 
-def earn_tasks(page, ctx):
+def earn_tasks(page, ctx, mobile=False):
     """Work the 'Gagner plus de pièces' sheet: claim what is claimable, open
     every task that starts with a button and finish the ones with an N/M badge
     by tapping the items they ask for. Games, feedback, installs and anything
@@ -1406,7 +1597,7 @@ def earn_tasks(page, ctx):
             log(f"  skipped {r['name']!r}: no button")
             continue
 
-        res = work_task(page, ctx, r)
+        res = work_task(page, ctx, r, mobile=mobile)
         if res["completed"]:
             stats["completed"] += 1
         else:
@@ -1520,10 +1711,10 @@ def main():
             timezone_id="Africa/Casablanca",
         )
         mpage = mobile.new_page()
-        open_coins(mpage)
-        france = collect_stage(mpage, None, "france-mobile")
-        earn_lines = earn_tasks(mpage, mobile)
-        open_coins(mpage)
+        open_coins(mpage, mobile=True)
+        france = collect_stage(mpage, None, "france-mobile", mobile=True)
+        earn_lines = earn_tasks(mpage, mobile, mobile=True)
+        open_coins(mpage, mobile=True)
         log(f"[france-mobile] screenshot on: {mpage.url} | {mpage.title()!r}")
         mpage.screenshot(path="coins_france.png")
         france["after"] = read_balance(mpage) or france["after"]
