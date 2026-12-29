@@ -1,7 +1,18 @@
-name: aliexpress-coins
+name: coins
 
 on:
   workflow_dispatch:
+    inputs:
+      account:
+        description: "أشمن حساب تشغل"
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - "1"
+          - "2"
+          - "3"
   schedule:
     - cron: "0 9 * * *"
 
@@ -21,12 +32,18 @@ jobs:
       max-parallel: 1
       matrix:
         include:
-          - name: "الحساب 1"
+          - key: "1"
+            name: "الحساب 1"
             cookie_secret: ALIEXPRESS_COOKIES
             chat_id_secret: TELEGRAM_CHAT_ID
-          - name: "الحساب 2"
+          - key: "2"
+            name: "الحساب 2"
             cookie_secret: ALIEXPRESS_COOKIES_2
             chat_id_secret: TELEGRAM_CHAT_ID_2
+          - key: "3"
+            name: "الحساب 3"
+            cookie_secret: ALIEXPRESS_COOKIES_3
+            chat_id_secret: TELEGRAM_CHAT_ID_3
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -63,6 +80,7 @@ jobs:
         run: python -m playwright install --with-deps chromium
 
       - name: Run the check-in
+        if: ${{ github.event_name == 'schedule' || inputs.account == 'all' || inputs.account == matrix.key }}
         env:
           ACCOUNT_NAME: ${{ matrix.name }}
           ALIEXPRESS_COOKIES: ${{ secrets[matrix.cookie_secret] }}
